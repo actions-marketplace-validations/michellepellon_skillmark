@@ -28,6 +28,7 @@ pub struct Frontmatter {
 pub struct Body {
     pub raw: String,
     pub line_count: usize,
+    pub word_count: usize,
     pub estimated_tokens: usize,
     pub file_references: Vec<FileReference>,
     pub headings: Vec<Heading>,
@@ -101,6 +102,7 @@ pub enum Severity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Category {
     SpecCompliance,
+    Security,
     DescriptionQuality,
     ContentEfficiency,
     ComposabilityClarity,

@@ -95,6 +95,35 @@ static VALIDATION_HEADING: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)(validat|verif|test|check)").unwrap()
 });
 
+static EXAMPLES_HEADING: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)example").unwrap()
+});
+
+static TROUBLESHOOTING_HEADING: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)troubleshoot|error\s*handling|common\s*issues").unwrap()
+});
+
+// I013 (Tier 2): negative-trigger phrases that explicitly disambiguate when
+// NOT to use a skill. The guide proposes these as the canonical fix for
+// overtriggering ("Do NOT use for X (use Y skill instead)").
+static NEGATIVE_TRIGGER: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)\b(do\s*not|don't)\s+use\b|\binstead\s+use\b|\bnot\s+for\b|\buse\s+\w[\w-]*\s+(skill\s+)?instead\b").unwrap()
+});
+
+// I011: body language indicating an MCP integration. If the body references
+// MCP but the skill doesn't declare metadata.mcp-server, that's worth flagging.
+static MCP_BODY: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)\bmcp\b|\bmodel\s+context\s+protocol\b").unwrap()
+});
+
+// I014 (Tier 2): imperative validation language in prose. The guide's
+// "Instructions not followed" troubleshooting notes that code is deterministic
+// where language interpretation isn't, and recommends bundling a script for
+// critical validations.
+static VALIDATION_PROSE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)\b(verify|validate|ensure|must\s+check|critical)\b").unwrap()
+});
+
 // ---------------------------------------------------------------------------
 // Main entry point
 // ---------------------------------------------------------------------------
@@ -117,11 +146,12 @@ pub fn lint(skill: &Skill) -> Vec<Diagnostic> {
         ));
     }
 
-    // W002
-    if skill.body.estimated_tokens > 5000 {
+    // W002: per "The Complete Guide to Building Skills for Claude" troubleshooting,
+    // keep SKILL.md under 5,000 words. Move detail to references/ for progressive disclosure.
+    if skill.body.word_count > 5000 {
         diagnostics.push(warn(
             "W002",
-            format!("body has ~{} tokens (>5000); consider reducing content", skill.body.estimated_tokens),
+            format!("body has {} words (>5000); consider splitting into referenced files", skill.body.word_count),
             skill,
             Category::ContentEfficiency,
         ));
@@ -243,6 +273,11 @@ pub fn lint(skill: &Skill) -> Vec<Diagnostic> {
     // W024: reference files in scripts/references/assets dirs not mentioned in body
     check_unreferenced_files(skill, &mut diagnostics);
 
+    // W029: README.md inside the skill folder. Guide forbids this — all docs
+    // belong in SKILL.md or references/. Repo-level READMEs (above the skill
+    // folder) are fine and unaffected.
+    check_no_readme_in_skill(skill, &mut diagnostics);
+
     // -- Info rules --
     // I001
     if !skill.file_tree.has_scripts {
@@ -318,6 +353,43 @@ pub fn lint(skill: &Skill) -> Vec<Diagnostic> {
         }
     }
 
+    // I007: per guide's recommended SKILL.md template, an `## Examples`
+    // section helps Claude understand intended usage patterns.
+    {
+        let has_examples_heading = skill
+            .body
+            .headings
+            .iter()
+            .any(|h| EXAMPLES_HEADING.is_match(&h.text));
+        if !has_examples_heading {
+            diagnostics.push(info(
+                "I007",
+                "no heading for examples (e.g. '## Examples')".into(),
+                skill,
+                Category::Discoverability,
+            ));
+        }
+    }
+
+    // I008: guide's recommended SKILL.md template includes a `## Troubleshooting`
+    // section with Error/Cause/Solution sub-pattern. Distinct from I005 (gotchas
+    // are *known limitations*; troubleshooting is *runtime error recovery*).
+    {
+        let has_troubleshooting = skill
+            .body
+            .headings
+            .iter()
+            .any(|h| TROUBLESHOOTING_HEADING.is_match(&h.text));
+        if !has_troubleshooting {
+            diagnostics.push(info(
+                "I008",
+                "no heading for troubleshooting / error handling / common issues".into(),
+                skill,
+                Category::Discoverability,
+            ));
+        }
+    }
+
     // I012: no license field AND no LICENSE file
     if skill.frontmatter.license.is_none() {
         let has_license_file = skill.file_tree.files.iter().any(|f| {
@@ -338,6 +410,80 @@ pub fn lint(skill: &Skill) -> Vec<Diagnostic> {
         }
     }
 
+    // I013 (Tier 2): description lacks negative-trigger phrasing.
+    // The guide recommends negative triggers as the remediation for
+    // overtriggering. Many skills won't need this — gated behind
+    // --experimental so it doesn't generate noise by default.
+    if !desc.is_empty() && !NEGATIVE_TRIGGER.is_match(desc) {
+        diagnostics.push(info(
+            "I013",
+            "description has no negative-trigger phrasing (e.g. \"Do NOT use for X\", \"use Y instead\"); consider adding if the skill overtriggers".into(),
+            skill,
+            Category::DescriptionQuality,
+        ));
+    }
+
+    // I009/I010/I011: suggested metadata keys (author, version, mcp-server).
+    // Per the guide's Reference B "All optional fields" these are *Suggested*
+    // — not required by spec, but improve discoverability and downstream
+    // tooling. I011 is conditional on the body discussing MCP at all, so
+    // non-MCP skills aren't nagged.
+    {
+        let metadata_has = |key: &str| -> bool {
+            match skill.frontmatter.metadata.as_ref() {
+                Some(serde_yaml::Value::Mapping(m)) => {
+                    m.contains_key(serde_yaml::Value::String(key.to_string()))
+                }
+                _ => false,
+            }
+        };
+
+        if !metadata_has("author") {
+            diagnostics.push(info(
+                "I009",
+                "no `metadata.author` declared; guide suggests including it".into(),
+                skill,
+                Category::Discoverability,
+            ));
+        }
+        if !metadata_has("version") {
+            diagnostics.push(info(
+                "I010",
+                "no `metadata.version` declared; guide suggests including it".into(),
+                skill,
+                Category::Discoverability,
+            ));
+        }
+        if MCP_BODY.is_match(&skill.body.raw) && !metadata_has("mcp-server") {
+            diagnostics.push(info(
+                "I011",
+                "body mentions MCP but no `metadata.mcp-server` declared".into(),
+                skill,
+                Category::Discoverability,
+            ));
+        }
+    }
+
+    // I014 (Tier 2): heavy validation prose without a scripts/ directory.
+    // Scored under ScriptQuality, but note that when has_scripts=false the
+    // scorer auto-passes that category — so this rule's diagnostic surfaces
+    // even though the score won't reflect it. That's acceptable: the value is
+    // the warning itself, pointing authors at the guide's recommendation to
+    // implement critical validations as code rather than prose.
+    if !skill.file_tree.has_scripts {
+        let match_count = VALIDATION_PROSE.find_iter(&skill.body.raw).count();
+        if match_count >= 3 {
+            diagnostics.push(info(
+                "I014",
+                format!(
+                    "body uses {match_count} imperative validation phrases but no scripts/ directory; consider implementing critical validations as code"
+                ),
+                skill,
+                Category::ScriptQuality,
+            ));
+        }
+    }
+
     // I015: description keyword diversity < 2 trigger scenarios
     if !desc.is_empty() {
         let trigger_count = TRIGGER_PATTERNS
@@ -354,14 +500,41 @@ pub fn lint(skill: &Skill) -> Vec<Diagnostic> {
         }
     }
 
-    // I016: progressive disclosure ratio = 0 (no referenced content)
-    if skill.file_tree.total_content_size == 0 {
-        diagnostics.push(info(
-            "I016",
-            "no referenced content (scripts/references/assets/examples are empty or missing)".into(),
-            skill,
-            Category::ContentEfficiency,
-        ));
+    // I016: progressive disclosure ratio.
+    //
+    // The guide describes a three-level disclosure system (frontmatter → body
+    // → linked files). A healthy skill keeps SKILL.md focused and moves detail
+    // into references/. Compute:
+    //
+    //     ratio = referenced_content_bytes / (body_bytes + referenced_content_bytes)
+    //
+    // and fire when ratio < I016_RATIO_THRESHOLD on bodies above
+    // I016_MIN_BODY_BYTES — small skills don't need progressive disclosure.
+    {
+        const I016_MIN_BODY_BYTES: usize = 2000;
+        const I016_RATIO_THRESHOLD: f64 = 0.2;
+
+        let body_bytes = skill.body.raw.len();
+        if body_bytes >= I016_MIN_BODY_BYTES {
+            let ref_bytes = skill.file_tree.total_content_size;
+            let total = body_bytes + ref_bytes;
+            let ratio = if total == 0 {
+                0.0
+            } else {
+                ref_bytes as f64 / total as f64
+            };
+            if ratio < I016_RATIO_THRESHOLD {
+                diagnostics.push(info(
+                    "I016",
+                    format!(
+                        "progressive disclosure ratio is {:.2} (<{:.2}); move detail from SKILL.md to references/",
+                        ratio, I016_RATIO_THRESHOLD
+                    ),
+                    skill,
+                    Category::ContentEfficiency,
+                ));
+            }
+        }
     }
 
     diagnostics
@@ -370,6 +543,35 @@ pub fn lint(skill: &Skill) -> Vec<Diagnostic> {
 // ---------------------------------------------------------------------------
 // W024: files in scripts/references/assets not mentioned in body
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// W029: README.md inside the skill folder
+// ---------------------------------------------------------------------------
+
+fn check_no_readme_in_skill(skill: &Skill, diagnostics: &mut Vec<Diagnostic>) {
+    let Ok(entries) = std::fs::read_dir(&skill.path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let name = entry.file_name();
+        let lower = name.to_string_lossy().to_lowercase();
+        if lower == "readme" || lower.starts_with("readme.") {
+            diagnostics.push(warn(
+                "W029",
+                format!(
+                    "'{}' found inside skill folder; documentation belongs in SKILL.md or references/",
+                    name.to_string_lossy()
+                ),
+                skill,
+                Category::ComposabilityClarity,
+            ));
+            return;
+        }
+    }
+}
 
 fn check_unreferenced_files(skill: &Skill, diagnostics: &mut Vec<Diagnostic>) {
     let subdirs = ["scripts", "references", "assets"];
@@ -434,6 +636,68 @@ mod tests {
         let skill = make_skill_parsed(&skill_dir, &content);
         let diags = lint(&skill);
         assert!(has_rule(&diags, "W001"), "expected W001, got: {diags:?}");
+    }
+
+    #[test]
+    fn test_w002_fires_above_5000_words() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        // 5001 words (one per line)
+        let body = "word\n".repeat(5001);
+        let content = format!(
+            "---\nname: my-skill\ndescription: Use this skill when validating files with verbs like check, parse, run\n---\n{body}"
+        );
+        let skill = make_skill_parsed(&skill_dir, &content);
+        let diags = lint(&skill);
+        assert!(has_rule(&diags, "W002"), "expected W002, got: {diags:?}");
+    }
+
+    #[test]
+    fn test_w002_does_not_fire_at_5000_words() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        // Exactly 5000 words — boundary should not fire (rule is strictly greater than).
+        let body = "word\n".repeat(5000);
+        let content = format!(
+            "---\nname: my-skill\ndescription: Use this skill when validating files with verbs like check, parse, run\n---\n{body}"
+        );
+        let skill = make_skill_parsed(&skill_dir, &content);
+        let diags = lint(&skill);
+        assert!(
+            !has_rule(&diags, "W002"),
+            "W002 should not fire at exactly 5000 words, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn test_w002_does_not_fire_on_short_body() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when validating files with verbs like check, parse, run\n---\n# Heading\n\nA short body.\n";
+        let skill = make_skill_parsed(&skill_dir, content);
+        let diags = lint(&skill);
+        assert!(
+            !has_rule(&diags, "W002"),
+            "W002 should not fire on short body, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn test_w002_message_mentions_words() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let body = "word\n".repeat(5001);
+        let content = format!(
+            "---\nname: my-skill\ndescription: Use this skill when validating files with verbs like check, parse, run\n---\n{body}"
+        );
+        let skill = make_skill_parsed(&skill_dir, &content);
+        let diags = lint(&skill);
+        let w002 = diags.iter().find(|d| d.rule_id == "W002").expect("W002 must fire");
+        assert!(
+            w002.message.contains("words"),
+            "W002 message should mention 'words', got: {}",
+            w002.message
+        );
     }
 
     #[test]
@@ -514,6 +778,434 @@ mod tests {
         let skill = make_skill_parsed(&skill_dir, content);
         let diags = lint(&skill);
         assert!(has_rule(&diags, "I012"), "expected I012, got: {diags:?}");
+    }
+
+    #[test]
+    fn test_i007_no_examples_heading() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when validating files\n---\n# Overview\n\nSome body.\n";
+        let skill = make_skill_parsed(&skill_dir, content);
+        let diags = lint(&skill);
+        assert!(has_rule(&diags, "I007"), "expected I007, got: {diags:?}");
+    }
+
+    #[test]
+    fn test_i007_passes_with_examples_heading() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when validating files\n---\n# Overview\n\n## Examples\n\nExample 1.\n";
+        let skill = make_skill_parsed(&skill_dir, content);
+        let diags = lint(&skill);
+        assert!(
+            !has_rule(&diags, "I007"),
+            "I007 should not fire when an Examples heading exists, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn test_i007_passes_with_example_subheading() {
+        // Singular 'Example' inside a nested heading is also acceptable.
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when validating files\n---\n# Overview\n\n### Example 1: Basic usage\n";
+        let skill = make_skill_parsed(&skill_dir, content);
+        let diags = lint(&skill);
+        assert!(
+            !has_rule(&diags, "I007"),
+            "I007 should not fire on 'Example 1' subheading, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn test_i007_does_not_match_body_text() {
+        // Regex must match against headings only, not arbitrary body text.
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when validating files\n---\n# Overview\n\nFor example, you might do X.\n";
+        let skill = make_skill_parsed(&skill_dir, content);
+        let diags = lint(&skill);
+        assert!(
+            has_rule(&diags, "I007"),
+            "I007 should fire — no Examples heading despite 'For example' in body, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn test_i008_no_troubleshooting_heading() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when validating files\n---\n# Overview\n\n## Examples\n\nNo troubleshooting section.\n";
+        let skill = make_skill_parsed(&skill_dir, content);
+        let diags = lint(&skill);
+        assert!(has_rule(&diags, "I008"), "expected I008, got: {diags:?}");
+    }
+
+    #[test]
+    fn test_i008_passes_with_troubleshooting_heading() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when validating files\n---\n# Overview\n\n## Troubleshooting\n\nError: foo\n";
+        let skill = make_skill_parsed(&skill_dir, content);
+        let diags = lint(&skill);
+        assert!(
+            !has_rule(&diags, "I008"),
+            "I008 should not fire when Troubleshooting heading exists, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn test_i008_passes_with_common_issues_heading() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when validating files\n---\n## Common Issues\n\nFoo.\n";
+        let skill = make_skill_parsed(&skill_dir, content);
+        let diags = lint(&skill);
+        assert!(
+            !has_rule(&diags, "I008"),
+            "I008 should not fire on 'Common Issues' heading, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn test_i008_passes_with_error_handling_heading() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when validating files\n---\n## Error Handling\n\nFoo.\n";
+        let skill = make_skill_parsed(&skill_dir, content);
+        let diags = lint(&skill);
+        assert!(
+            !has_rule(&diags, "I008"),
+            "I008 should not fire on 'Error Handling' heading, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn test_i008_not_satisfied_by_gotcha_heading() {
+        // I005 (gotchas) and I008 (troubleshooting) are distinct concepts.
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when validating files\n---\n## Gotchas\n\nFoo.\n";
+        let skill = make_skill_parsed(&skill_dir, content);
+        let diags = lint(&skill);
+        assert!(
+            has_rule(&diags, "I008"),
+            "I008 should still fire — a 'Gotchas' heading satisfies I005 but not I008, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn test_i013_fires_when_description_lacks_negative_trigger() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when validating and checking source files across the project\n---\n# Heading\nBody\n";
+        let skill = make_skill_parsed(&skill_dir, content);
+        let diags = lint(&skill);
+        assert!(has_rule(&diags, "I013"), "expected I013, got: {diags:?}");
+    }
+
+    #[test]
+    fn test_i013_passes_with_do_not_use_for() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when validating files. Do NOT use for simple text formatting.\n---\n# Heading\nBody\n";
+        let skill = make_skill_parsed(&skill_dir, content);
+        let diags = lint(&skill);
+        assert!(!has_rule(&diags, "I013"), "I013 should not fire, got: {diags:?}");
+    }
+
+    #[test]
+    fn test_i013_passes_with_dont_use() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when validating files. Don't use it for code linting.\n---\n# Heading\nBody\n";
+        let skill = make_skill_parsed(&skill_dir, content);
+        let diags = lint(&skill);
+        assert!(!has_rule(&diags, "I013"), "I013 should not fire, got: {diags:?}");
+    }
+
+    #[test]
+    fn test_i013_passes_with_use_x_instead() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when validating files. For exploration, use data-viz skill instead.\n---\n# Heading\nBody\n";
+        let skill = make_skill_parsed(&skill_dir, content);
+        let diags = lint(&skill);
+        assert!(!has_rule(&diags, "I013"), "I013 should not fire, got: {diags:?}");
+    }
+
+    #[test]
+    fn test_i013_passes_with_not_for() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when validating CSV files. Not for binary data formats.\n---\n# Heading\nBody\n";
+        let skill = make_skill_parsed(&skill_dir, content);
+        let diags = lint(&skill);
+        assert!(!has_rule(&diags, "I013"), "I013 should not fire, got: {diags:?}");
+    }
+
+    #[test]
+    fn test_w029_readme_md_inside_skill_folder() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when validating files\n---\n# Heading\nBody\n";
+        let _ = make_skill_parsed(&skill_dir, content);
+        fs::write(skill_dir.join("README.md"), "human README").unwrap();
+        // Re-load to pick up the new file
+        let skill = crate::discovery::load_skill(&skill_dir).unwrap();
+        let diags = lint(&skill);
+        assert!(has_rule(&diags, "W029"), "expected W029, got: {diags:?}");
+    }
+
+    #[test]
+    fn test_w029_lowercase_readme_also_caught() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when validating files\n---\n# Heading\nBody\n";
+        let _ = make_skill_parsed(&skill_dir, content);
+        fs::write(skill_dir.join("readme.md"), "human README").unwrap();
+        let skill = crate::discovery::load_skill(&skill_dir).unwrap();
+        let diags = lint(&skill);
+        assert!(has_rule(&diags, "W029"), "expected W029, got: {diags:?}");
+    }
+
+    #[test]
+    fn test_w029_readme_with_other_extension() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when validating files\n---\n# Heading\nBody\n";
+        let _ = make_skill_parsed(&skill_dir, content);
+        fs::write(skill_dir.join("README.txt"), "human README").unwrap();
+        let skill = crate::discovery::load_skill(&skill_dir).unwrap();
+        let diags = lint(&skill);
+        assert!(has_rule(&diags, "W029"), "expected W029 for README.txt, got: {diags:?}");
+    }
+
+    #[test]
+    fn test_w029_does_not_fire_without_readme() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when validating files\n---\n# Heading\nBody\n";
+        let skill = make_skill_parsed(&skill_dir, content);
+        let diags = lint(&skill);
+        assert!(
+            !has_rule(&diags, "W029"),
+            "W029 should not fire without a README, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn test_w029_ignores_repo_level_readme() {
+        // README.md in a parent directory should not trigger.
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when validating files\n---\n# Heading\nBody\n";
+        let skill = make_skill_parsed(&skill_dir, content);
+        // Place a README one level above the skill folder.
+        fs::write(dir.path().join("README.md"), "repo README").unwrap();
+        let diags = lint(&skill);
+        assert!(
+            !has_rule(&diags, "W029"),
+            "W029 must ignore READMEs outside the skill folder, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn test_i016_does_not_fire_on_small_skill() {
+        // Tiny bodies are exempt — the guide doesn't expect progressive
+        // disclosure for trivial skills.
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when validating and checking files\n---\nShort body.\n";
+        let skill = make_skill_parsed(&skill_dir, content);
+        let diags = lint(&skill);
+        assert!(
+            !has_rule(&diags, "I016"),
+            "I016 should not fire on a small body, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn test_i016_fires_on_large_skill_with_no_refs() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        // ~3kb body, no references at all.
+        let body = "Long line of content for the skill body.\n".repeat(80);
+        let content = format!(
+            "---\nname: my-skill\ndescription: Use this skill when validating and checking files\n---\n{body}"
+        );
+        let skill = make_skill_parsed(&skill_dir, &content);
+        let diags = lint(&skill);
+        assert!(has_rule(&diags, "I016"), "expected I016, got: {diags:?}");
+    }
+
+    #[test]
+    fn test_i016_passes_on_large_skill_with_good_ratio() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let body = "Body content.\n".repeat(150); // ~2kb
+        let content = format!(
+            "---\nname: my-skill\ndescription: Use this skill when validating and checking files\n---\n{body}"
+        );
+        let _ = make_skill_parsed(&skill_dir, &content);
+        // Add references/ with substantial content — at least 25% of total.
+        let refs_dir = skill_dir.join("references");
+        fs::create_dir_all(&refs_dir).unwrap();
+        fs::write(refs_dir.join("guide.md"), "x".repeat(4000)).unwrap();
+        let skill = crate::discovery::load_skill(&skill_dir).unwrap();
+        let diags = lint(&skill);
+        assert!(
+            !has_rule(&diags, "I016"),
+            "I016 should not fire when ratio is healthy, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn test_i016_fires_when_ratio_below_threshold() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        // Large body, tiny reference — ratio well under 0.2.
+        let body = "Body content for the skill.\n".repeat(200); // ~5kb
+        let content = format!(
+            "---\nname: my-skill\ndescription: Use this skill when validating and checking files\n---\n{body}"
+        );
+        let _ = make_skill_parsed(&skill_dir, &content);
+        let refs_dir = skill_dir.join("references");
+        fs::create_dir_all(&refs_dir).unwrap();
+        fs::write(refs_dir.join("note.md"), "tiny").unwrap();
+        let skill = crate::discovery::load_skill(&skill_dir).unwrap();
+        let diags = lint(&skill);
+        assert!(
+            has_rule(&diags, "I016"),
+            "I016 should fire when ratio < 0.2, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn test_i009_fires_when_author_missing() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when validating files\n---\n# Heading\nBody\n";
+        let skill = make_skill_parsed(&skill_dir, content);
+        let diags = lint(&skill);
+        assert!(has_rule(&diags, "I009"), "expected I009, got: {diags:?}");
+    }
+
+    #[test]
+    fn test_i009_passes_when_author_present() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when validating files\nmetadata:\n  author: nobody\n---\n# Heading\nBody\n";
+        let skill = make_skill_parsed(&skill_dir, content);
+        let diags = lint(&skill);
+        assert!(!has_rule(&diags, "I009"), "I009 should not fire, got: {diags:?}");
+    }
+
+    #[test]
+    fn test_i010_fires_when_version_missing() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when validating files\n---\n# Heading\nBody\n";
+        let skill = make_skill_parsed(&skill_dir, content);
+        let diags = lint(&skill);
+        assert!(has_rule(&diags, "I010"), "expected I010, got: {diags:?}");
+    }
+
+    #[test]
+    fn test_i011_fires_when_mcp_referenced_without_metadata() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when validating files\n---\n# Heading\n\nThis skill talks to the MCP server.\n";
+        let skill = make_skill_parsed(&skill_dir, content);
+        let diags = lint(&skill);
+        assert!(has_rule(&diags, "I011"), "expected I011, got: {diags:?}");
+    }
+
+    #[test]
+    fn test_i011_does_not_fire_without_mcp_language() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when validating files\n---\n# Heading\n\nNothing related here.\n";
+        let skill = make_skill_parsed(&skill_dir, content);
+        let diags = lint(&skill);
+        assert!(
+            !has_rule(&diags, "I011"),
+            "I011 should not fire without MCP language, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn test_i011_passes_when_mcp_server_declared() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when validating files\nmetadata:\n  mcp-server: some-server\n---\n# Heading\n\nThis skill talks to the MCP server.\n";
+        let skill = make_skill_parsed(&skill_dir, content);
+        let diags = lint(&skill);
+        assert!(!has_rule(&diags, "I011"), "I011 should not fire, got: {diags:?}");
+    }
+
+    #[test]
+    fn test_i014_fires_with_validation_prose_no_scripts() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when checking files\n---\n# Steps\n\nVerify the format. Validate the schema. Ensure data integrity.\n";
+        let skill = make_skill_parsed(&skill_dir, content);
+        let diags = lint(&skill);
+        assert!(has_rule(&diags, "I014"), "expected I014, got: {diags:?}");
+    }
+
+    #[test]
+    fn test_i014_does_not_fire_with_scripts_present() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when checking files\n---\n# Steps\n\nVerify the format. Validate the schema. Ensure data integrity.\n";
+        let _ = make_skill_parsed(&skill_dir, content);
+        fs::create_dir_all(skill_dir.join("scripts")).unwrap();
+        fs::write(skill_dir.join("scripts").join("check.py"), "print('ok')").unwrap();
+        let skill = crate::discovery::load_skill(&skill_dir).unwrap();
+        let diags = lint(&skill);
+        assert!(
+            !has_rule(&diags, "I014"),
+            "I014 should not fire when scripts/ exists, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn test_i014_does_not_fire_below_threshold() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        // Only 2 matches — below the 3-match threshold.
+        let content = "---\nname: my-skill\ndescription: Use this skill when checking files\n---\n# Steps\n\nVerify the format. Validate the schema.\n";
+        let skill = make_skill_parsed(&skill_dir, content);
+        let diags = lint(&skill);
+        assert!(
+            !has_rule(&diags, "I014"),
+            "I014 should not fire below 3 matches, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn test_i014_fires_at_three_matches() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        // Boundary: exactly 3 distinct keywords.
+        let content = "---\nname: my-skill\ndescription: Use this skill when checking files\n---\n# Steps\n\nVerify foo. Validate bar. Ensure baz.\n";
+        let skill = make_skill_parsed(&skill_dir, content);
+        let diags = lint(&skill);
+        assert!(has_rule(&diags, "I014"), "expected I014 at 3 matches, got: {diags:?}");
+    }
+
+    #[test]
+    fn test_i014_does_not_fire_on_clean_body() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        let content = "---\nname: my-skill\ndescription: Use this skill when checking files\n---\n# Steps\n\nDo the thing then return.\n";
+        let skill = make_skill_parsed(&skill_dir, content);
+        let diags = lint(&skill);
+        assert!(
+            !has_rule(&diags, "I014"),
+            "I014 should not fire on clean body, got: {diags:?}"
+        );
     }
 
     #[test]

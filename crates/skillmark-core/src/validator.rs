@@ -197,6 +197,9 @@ pub fn validate(skill_dir: &Path) -> Vec<Diagnostic> {
     // --- Allowed-tools rules (E025-E029) ---
     validate_allowed_tools(&fm.allowed_tools, &skill_md_path, &mut diagnostics);
 
+    // --- E036: XML angle brackets in any frontmatter value (security) ---
+    validate_no_angle_brackets(&fm, &skill_md_path, &mut diagnostics);
+
     // --- E030: Unknown fields ---
     for key in fm.unknown_fields.keys() {
         if !ALLOWED_FIELDS.contains(key.as_str()) {
@@ -385,6 +388,21 @@ fn validate_name(
                 true,
             ));
         }
+    }
+
+    // E037: reserved name prefix ('claude' or 'anthropic').
+    // Anthropic reserves these prefixes for official skills. Strict prefix
+    // match against the NFKC-normalized, lowercased name.
+    if lowered.starts_with("claude") || lowered.starts_with("anthropic") {
+        diagnostics.push(diag(
+            "E037",
+            format!(
+                "name '{nfkc_name}' uses a reserved prefix ('claude' or 'anthropic'); these prefixes are reserved for Anthropic-official skills"
+            ),
+            path,
+            None,
+            false,
+        ));
     }
 }
 
@@ -666,6 +684,83 @@ fn check_unbalanced_parens(s: &str, path: &Path, diagnostics: &mut Vec<Diagnosti
 }
 
 // ---------------------------------------------------------------------------
+// E036: XML angle brackets in frontmatter (security restriction)
+//
+// Per "The Complete Guide to Building Skills for Claude": XML angle brackets
+// (`<`, `>`) are forbidden anywhere in frontmatter because frontmatter appears
+// in Claude's system prompt and malicious content could inject instructions.
+// ---------------------------------------------------------------------------
+
+fn validate_no_angle_brackets(
+    fm: &crate::model::Frontmatter,
+    path: &Path,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let mut report = |field: &str| {
+        diagnostics.push(diag(
+            "E036",
+            format!(
+                "frontmatter field '{field}' contains '<' or '>' (forbidden: frontmatter appears in Claude's system prompt)"
+            ),
+            path,
+            None,
+            false,
+        ));
+    };
+
+    if let Some(s) = fm.name.as_deref() {
+        if str_has_angle(s) {
+            report("name");
+        }
+    }
+    if let Some(s) = fm.description.as_deref() {
+        if str_has_angle(s) {
+            report("description");
+        }
+    }
+    if let Some(s) = fm.license.as_deref() {
+        if str_has_angle(s) {
+            report("license");
+        }
+    }
+    if let Some(s) = fm.compatibility.as_deref() {
+        if str_has_angle(s) {
+            report("compatibility");
+        }
+    }
+    if let Some(v) = fm.metadata.as_ref() {
+        if value_has_angle(v) {
+            report("metadata");
+        }
+    }
+    if let Some(v) = fm.allowed_tools.as_ref() {
+        if value_has_angle(v) {
+            report("allowed-tools");
+        }
+    }
+    for (key, v) in &fm.unknown_fields {
+        if str_has_angle(key) || value_has_angle(v) {
+            report(key);
+        }
+    }
+}
+
+fn str_has_angle(s: &str) -> bool {
+    s.contains('<') || s.contains('>')
+}
+
+fn value_has_angle(v: &serde_yaml::Value) -> bool {
+    match v {
+        serde_yaml::Value::String(s) => str_has_angle(s),
+        serde_yaml::Value::Sequence(seq) => seq.iter().any(value_has_angle),
+        serde_yaml::Value::Mapping(m) => m.iter().any(|(k, val)| {
+            matches!(k, serde_yaml::Value::String(s) if str_has_angle(s)) || value_has_angle(val)
+        }),
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // E035: Secret/credential pattern scanning
 // ---------------------------------------------------------------------------
 
@@ -881,6 +976,141 @@ mod tests {
         );
         let diags = validate(&skill_dir);
         assert!(has_rule(&diags, "E030"), "expected E030, got: {diags:?}");
+    }
+
+    #[test]
+    fn test_e037_starts_with_claude() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("claude-helper");
+        make_skill(
+            &skill_dir,
+            "---\nname: claude-helper\ndescription: a test\n---\nbody\n",
+        );
+        let diags = validate(&skill_dir);
+        assert!(has_rule(&diags, "E037"), "expected E037, got: {diags:?}");
+    }
+
+    #[test]
+    fn test_e037_starts_with_anthropic() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("anthropic-tools");
+        make_skill(
+            &skill_dir,
+            "---\nname: anthropic-tools\ndescription: a test\n---\nbody\n",
+        );
+        let diags = validate(&skill_dir);
+        assert!(has_rule(&diags, "E037"), "expected E037, got: {diags:?}");
+    }
+
+    #[test]
+    fn test_e037_uppercase_claude_prefix_still_fires() {
+        // Should fire even though the name also trips E012 (uppercase).
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("claude-foo");
+        make_skill(
+            &skill_dir,
+            "---\nname: Claude-Foo\ndescription: a test\n---\nbody\n",
+        );
+        let diags = validate(&skill_dir);
+        assert!(has_rule(&diags, "E037"), "expected E037, got: {diags:?}");
+    }
+
+    #[test]
+    fn test_e037_does_not_fire_on_unrelated_name() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("clean-up");
+        make_skill(
+            &skill_dir,
+            "---\nname: clean-up\ndescription: a test\n---\nbody\n",
+        );
+        let diags = validate(&skill_dir);
+        assert!(
+            !has_rule(&diags, "E037"),
+            "E037 should not fire on 'clean-up', got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn test_e037_does_not_fire_on_substring_match() {
+        // 'an-thing' starts with 'an', not 'anthropic'.
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("an-thing");
+        make_skill(
+            &skill_dir,
+            "---\nname: an-thing\ndescription: a test\n---\nbody\n",
+        );
+        let diags = validate(&skill_dir);
+        assert!(
+            !has_rule(&diags, "E037"),
+            "E037 should not fire on 'an-thing', got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn test_e036_angle_brackets_in_description() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        make_skill(
+            &skill_dir,
+            "---\nname: my-skill\ndescription: \"Use when input is <important>\"\n---\nbody\n",
+        );
+        let diags = validate(&skill_dir);
+        assert!(has_rule(&diags, "E036"), "expected E036, got: {diags:?}");
+    }
+
+    #[test]
+    fn test_e036_angle_brackets_in_name() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        make_skill(
+            &skill_dir,
+            "---\nname: \"my<skill>\"\ndescription: a test\n---\nbody\n",
+        );
+        let diags = validate(&skill_dir);
+        assert!(has_rule(&diags, "E036"), "expected E036, got: {diags:?}");
+    }
+
+    #[test]
+    fn test_e036_angle_brackets_in_metadata_nested() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        make_skill(
+            &skill_dir,
+            "---\nname: my-skill\ndescription: a test\nmetadata:\n  tags:\n    - \"a<b>c\"\n---\nbody\n",
+        );
+        let diags = validate(&skill_dir);
+        assert!(has_rule(&diags, "E036"), "expected E036, got: {diags:?}");
+    }
+
+    #[test]
+    fn test_e036_does_not_fire_on_clean_frontmatter() {
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        make_skill(
+            &skill_dir,
+            "---\nname: my-skill\ndescription: A useful test skill\nmetadata:\n  author: nobody\n  tags: [one, two]\n---\nbody\n",
+        );
+        let diags = validate(&skill_dir);
+        assert!(
+            !has_rule(&diags, "E036"),
+            "E036 should not fire on clean frontmatter, got: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn test_e036_does_not_fire_on_body_content() {
+        // Body may legitimately contain angle brackets (XML examples, HTML, etc.)
+        let dir = TempDir::new().unwrap();
+        let skill_dir = dir.path().join("my-skill");
+        make_skill(
+            &skill_dir,
+            "---\nname: my-skill\ndescription: A useful test skill\n---\n# Body\n\nUse `<div>` like so.\n",
+        );
+        let diags = validate(&skill_dir);
+        assert!(
+            !has_rule(&diags, "E036"),
+            "E036 should not fire on body content, got: {diags:?}"
+        );
     }
 
     #[test]

@@ -1,10 +1,11 @@
 use serde::Deserialize;
 use std::path::Path;
 
-const TIER2_RULES: &[&str] = &["W029", "W030", "W031", "W032", "I013", "I014", "E036"];
+const TIER2_RULES: &[&str] = &["W030", "W031", "W032", "I013", "I014"];
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
+#[derive(Default)]
 pub struct Config {
     pub fail_on: FailOn,
     pub min_score: u32,
@@ -16,7 +17,9 @@ pub struct Config {
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum FailOn {
+    #[default]
     Errors,
     Warnings,
     None,
@@ -24,7 +27,9 @@ pub enum FailOn {
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum OutputFormat {
+    #[default]
     Terminal,
     Json,
     Sarif,
@@ -33,6 +38,7 @@ pub enum OutputFormat {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
+#[derive(Default)]
 pub struct RulesConfig {
     pub disable: Vec<String>,
     pub experimental: bool,
@@ -40,6 +46,7 @@ pub struct RulesConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
+#[derive(Default)]
 pub struct ScoringConfig {
     pub weights: Weights,
     pub grades: Grades,
@@ -49,6 +56,7 @@ pub struct ScoringConfig {
 #[serde(default, rename_all = "kebab-case")]
 pub struct Weights {
     pub spec_compliance: f64,
+    pub security: f64,
     pub description_quality: f64,
     pub content_efficiency: f64,
     pub composability_clarity: f64,
@@ -67,61 +75,25 @@ pub struct Grades {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
+#[derive(Default)]
 pub struct PathsConfig {
     pub exclude: Vec<String>,
 }
 
 // --- Default implementations ---
 
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            fail_on: FailOn::default(),
-            min_score: 0,
-            format: OutputFormat::default(),
-            rules: RulesConfig::default(),
-            scoring: ScoringConfig::default(),
-            paths: PathsConfig::default(),
-        }
-    }
-}
 
-impl Default for FailOn {
-    fn default() -> Self {
-        FailOn::Errors
-    }
-}
 
-impl Default for OutputFormat {
-    fn default() -> Self {
-        OutputFormat::Terminal
-    }
-}
 
-impl Default for RulesConfig {
-    fn default() -> Self {
-        Self {
-            disable: Vec::new(),
-            experimental: false,
-        }
-    }
-}
 
-impl Default for ScoringConfig {
-    fn default() -> Self {
-        Self {
-            weights: Weights::default(),
-            grades: Grades::default(),
-        }
-    }
-}
 
 impl Default for Weights {
     fn default() -> Self {
         Self {
-            spec_compliance: 0.40,
-            description_quality: 0.20,
-            content_efficiency: 0.15,
+            spec_compliance: 0.35,
+            security: 0.15,
+            description_quality: 0.15,
+            content_efficiency: 0.10,
             composability_clarity: 0.10,
             script_quality: 0.10,
             discoverability: 0.05,
@@ -140,13 +112,6 @@ impl Default for Grades {
     }
 }
 
-impl Default for PathsConfig {
-    fn default() -> Self {
-        Self {
-            exclude: Vec::new(),
-        }
-    }
-}
 
 // --- Methods ---
 
@@ -192,9 +157,10 @@ mod tests {
         assert_eq!(cfg.format, OutputFormat::Terminal);
         assert!(cfg.rules.disable.is_empty());
         assert!(!cfg.rules.experimental);
-        assert!((cfg.scoring.weights.spec_compliance - 0.40).abs() < f64::EPSILON);
-        assert!((cfg.scoring.weights.description_quality - 0.20).abs() < f64::EPSILON);
-        assert!((cfg.scoring.weights.content_efficiency - 0.15).abs() < f64::EPSILON);
+        assert!((cfg.scoring.weights.spec_compliance - 0.35).abs() < f64::EPSILON);
+        assert!((cfg.scoring.weights.security - 0.15).abs() < f64::EPSILON);
+        assert!((cfg.scoring.weights.description_quality - 0.15).abs() < f64::EPSILON);
+        assert!((cfg.scoring.weights.content_efficiency - 0.10).abs() < f64::EPSILON);
         assert!((cfg.scoring.weights.composability_clarity - 0.10).abs() < f64::EPSILON);
         assert!((cfg.scoring.weights.script_quality - 0.10).abs() < f64::EPSILON);
         assert!((cfg.scoring.weights.discoverability - 0.05).abs() < f64::EPSILON);
@@ -217,11 +183,12 @@ disable = ["E001", "W010"]
 experimental = true
 
 [scoring.weights]
-spec-compliance = 0.35
-description-quality = 0.25
+spec-compliance = 0.30
+security = 0.15
+description-quality = 0.20
 content-efficiency = 0.15
 composability-clarity = 0.10
-script-quality = 0.10
+script-quality = 0.05
 discoverability = 0.05
 
 [scoring.grades]
@@ -239,7 +206,8 @@ exclude = ["vendor/**", "node_modules/**"]
         assert_eq!(cfg.format, OutputFormat::Json);
         assert_eq!(cfg.rules.disable, vec!["E001", "W010"]);
         assert!(cfg.rules.experimental);
-        assert!((cfg.scoring.weights.spec_compliance - 0.35).abs() < f64::EPSILON);
+        assert!((cfg.scoring.weights.spec_compliance - 0.30).abs() < f64::EPSILON);
+        assert!((cfg.scoring.weights.security - 0.15).abs() < f64::EPSILON);
         assert_eq!(cfg.scoring.grades.a, 95);
         assert_eq!(cfg.paths.exclude, vec!["vendor/**", "node_modules/**"]);
     }
@@ -254,12 +222,14 @@ exclude = ["vendor/**", "node_modules/**"]
         assert!(!cfg.is_rule_enabled("W010"));
 
         // Tier 2 rules are disabled when experimental=false
-        assert!(!cfg.is_rule_enabled("W029"));
-        assert!(!cfg.is_rule_enabled("E036"));
+        assert!(!cfg.is_rule_enabled("W030"));
 
         // Normal enabled rules return true
         assert!(cfg.is_rule_enabled("E002"));
         assert!(cfg.is_rule_enabled("W005"));
+        // Promoted Tier 1 rules (default-on)
+        assert!(cfg.is_rule_enabled("E036"));
+        assert!(cfg.is_rule_enabled("W029"));
     }
 
     #[test]
@@ -268,12 +238,10 @@ exclude = ["vendor/**", "node_modules/**"]
         cfg.rules.experimental = true;
 
         // Tier 2 rules are now enabled
-        assert!(cfg.is_rule_enabled("W029"));
         assert!(cfg.is_rule_enabled("W030"));
         assert!(cfg.is_rule_enabled("W031"));
         assert!(cfg.is_rule_enabled("W032"));
         assert!(cfg.is_rule_enabled("I013"));
         assert!(cfg.is_rule_enabled("I014"));
-        assert!(cfg.is_rule_enabled("E036"));
     }
 }

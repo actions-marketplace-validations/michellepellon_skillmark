@@ -11,19 +11,28 @@ const SPEC_COMPLIANCE_RULES: &[&str] = &[
     "E001", "E002", "E003", "E004", "E005", "E006", "E007", "E008", "E009", "E010", "E011",
     "E012", "E013", "E014", "E015", "E016", "E017", "E018", "E019", "E020", "E021", "E022",
     "E023", "E024", "E025", "E026", "E027", "E028", "E029", "E030", "E031", "E032", "E033",
-    "E034", "E035",
+    "E034", "E035", "E036", "E037",
 ];
 
-const DESCRIPTION_QUALITY_RULES: &[&str] = &["W003", "W004", "W005", "W020", "W023", "I015"];
+// Script-level security rules (deterministic AST/pattern checks on bundled
+// scripts). All fire at Severity::Error and gate CI by default. Rule IDs are
+// listed here so the scorer maps them to the Security category; they only fire
+// once the security analyzer detects the corresponding pattern. Skills with no
+// scripts produce no findings, so this category scores 100% for them.
+const SECURITY_RULES: &[&str] = &[
+    "S001", "S002", "S003", "S004", "S005", "S006", "S010", "S011", "S012",
+];
+
+const DESCRIPTION_QUALITY_RULES: &[&str] = &["W003", "W004", "W005", "W020", "W023", "I013", "I015"];
 
 const CONTENT_EFFICIENCY_RULES: &[&str] = &["W001", "W002", "I016", "W024", "W025"];
 
-const COMPOSABILITY_CLARITY_RULES_BASE: &[&str] = &["W021", "W009", "W006"];
+const COMPOSABILITY_CLARITY_RULES_BASE: &[&str] = &["W021", "W009", "W006", "W029"];
 const COMPOSABILITY_CLARITY_EXPERIMENTAL: &str = "W031";
 
-const SCRIPT_QUALITY_RULES: &[&str] = &["W026", "W027", "W028", "W018", "I009"];
+const SCRIPT_QUALITY_RULES: &[&str] = &["W026", "W027", "W028", "W018", "I014"];
 
-const DISCOVERABILITY_RULES: &[&str] = &["I012", "I002", "I005", "I006"];
+const DISCOVERABILITY_RULES: &[&str] = &["I012", "I002", "I005", "I006", "I007", "I008", "I009", "I010", "I011"];
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -33,9 +42,9 @@ const DISCOVERABILITY_RULES: &[&str] = &["I012", "I002", "I005", "I006"];
 pub fn score(diagnostics: &[Diagnostic], has_scripts: bool, config: &Config) -> ScoreCard {
     let fired: HashSet<&str> = diagnostics.iter().map(|d| d.rule_id.as_str()).collect();
 
-    let mut categories = Vec::with_capacity(6);
+    let mut categories = Vec::with_capacity(7);
 
-    // 1. Spec Compliance (weight 0.40)
+    // 1. Spec Compliance (weight 0.35)
     categories.push(score_category(
         "Spec Compliance",
         config.scoring.weights.spec_compliance,
@@ -44,7 +53,16 @@ pub fn score(diagnostics: &[Diagnostic], has_scripts: bool, config: &Config) -> 
         config,
     ));
 
-    // 2. Description Quality (weight 0.20)
+    // 2. Security (weight 0.15) — script-level dangerous-pattern checks.
+    categories.push(score_category(
+        "Security",
+        config.scoring.weights.security,
+        SECURITY_RULES,
+        &fired,
+        config,
+    ));
+
+    // 3. Description Quality (weight 0.15)
     categories.push(score_category(
         "Description Quality",
         config.scoring.weights.description_quality,
@@ -53,7 +71,7 @@ pub fn score(diagnostics: &[Diagnostic], has_scripts: bool, config: &Config) -> 
         config,
     ));
 
-    // 3. Content Efficiency (weight 0.15)
+    // 4. Content Efficiency (weight 0.10)
     categories.push(score_category(
         "Content Efficiency",
         config.scoring.weights.content_efficiency,
@@ -62,7 +80,7 @@ pub fn score(diagnostics: &[Diagnostic], has_scripts: bool, config: &Config) -> 
         config,
     ));
 
-    // 4. Composability & Clarity (weight 0.10) — add W031 if experimental enabled
+    // 5. Composability & Clarity (weight 0.10) — add W031 if experimental enabled
     let mut composability_rules: Vec<&str> = COMPOSABILITY_CLARITY_RULES_BASE.to_vec();
     if config.rules.experimental {
         composability_rules.push(COMPOSABILITY_CLARITY_EXPERIMENTAL);
@@ -75,7 +93,7 @@ pub fn score(diagnostics: &[Diagnostic], has_scripts: bool, config: &Config) -> 
         config,
     ));
 
-    // 5. Script Quality (weight 0.10) — 100% automatically if has_scripts == false
+    // 6. Script Quality (weight 0.10) — 100% automatically if has_scripts == false
     if !has_scripts {
         let weight = config.scoring.weights.script_quality;
         let rule_results = SCRIPT_QUALITY_RULES
@@ -103,7 +121,7 @@ pub fn score(diagnostics: &[Diagnostic], has_scripts: bool, config: &Config) -> 
         ));
     }
 
-    // 6. Discoverability (weight 0.05)
+    // 7. Discoverability (weight 0.05)
     categories.push(score_category(
         "Discoverability",
         config.scoring.weights.discoverability,
@@ -221,8 +239,7 @@ mod tests {
     #[test]
     fn test_spec_compliance_scoring() {
         let config = Config::default();
-        // Fire 2 E-rules → 33 passing out of 35 = 94.285...%
-        // weighted: 94.285... * 0.40 ≈ 37.714...
+        // Fire 2 E-rules → 35 passing out of 37
         let diagnostics = vec![dummy_diagnostic("E001"), dummy_diagnostic("E002")];
         let scorecard = score(&diagnostics, true, &config);
 
@@ -232,7 +249,7 @@ mod tests {
             .find(|c| c.name == "Spec Compliance")
             .expect("Spec Compliance category must exist");
 
-        let expected_score = (33.0 / 35.0) * 100.0;
+        let expected_score = (35.0 / 37.0) * 100.0;
         assert!(
             (spec_cat.score - expected_score).abs() < 0.1,
             "spec score should be ~{:.2}, got {:.2}",
@@ -240,7 +257,7 @@ mod tests {
             spec_cat.score
         );
 
-        let expected_weighted = expected_score * 0.40;
+        let expected_weighted = expected_score * 0.35;
         assert!(
             (spec_cat.weighted_score - expected_weighted).abs() < 0.1,
             "weighted spec score should be ~{:.2}, got {:.2}",
